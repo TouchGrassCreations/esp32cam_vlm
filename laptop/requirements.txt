@@ -1,6 +1,9 @@
 fastapi
 uvicorn[standard]
-python-multipart
 python-dotenv
 requests
 pillow
+
+# tests
+pytest
+httpx

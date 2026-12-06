@@ -1,193 +1,366 @@
-import base64
-import io
+"""FastAPI application.
+
+Three responsibilities, kept apart on purpose:
+
+  * ingestion  - accept a frame from a camera, store it as evidence
+  * perception - ask a vision model what is in that frame (perception.py)
+  * memory     - store observations and answer questions (memory.py)
+
+The ingest endpoint is a *client* of the memory service, exactly like the
+dashboard is. Nothing about remembering depends on which model produced the
+observation.
+"""
+
 import os
 import time
+from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
+from typing import List, Optional
 
-import requests
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
-from PIL import Image
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
-load_dotenv()
+from . import memory, perception
 
 BASE = Path(__file__).resolve().parent
-CAPTURE_DIR = BASE / "captures"
-CAPTURE_DIR.mkdir(exist_ok=True)
+load_dotenv(BASE / ".env")
 
-app = FastAPI(title="ESP32-CAM VLM Prototype")
+CAPTURE_DIR = Path(os.getenv("CAPTURE_DIR") or (BASE / "captures"))
+STATIC_DIR = BASE / "static"
+DEFAULT_CAMERA = os.getenv("DEFAULT_CAMERA_NAME", "esp32cam-1")
+# 0 keeps every snapshot. Anything else caps the number of files on disk.
+CAPTURE_RETENTION = int(os.getenv("CAPTURE_RETENTION", "0"))
 
-last_result = {
-    "timestamp": None,
-    "vlm": "Waiting for frame...",
-    "filename": None,
-    "size": None,
-}
 
-def normalize_image(data: bytes) -> bytes:
-    """Resize large images before VLM submission."""
-    img = Image.open(io.BytesIO(data)).convert("RGB")
-    img.thumbnail((1024, 1024))
-    out = io.BytesIO()
-    img.save(out, format="JPEG", quality=82)
-    return out.getvalue()
+@asynccontextmanager
+async def lifespan(_app):
+    CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
+    memory.init_db()
+    yield
 
-def ask_openrouter(image_bytes: bytes) -> str:
-    key = os.getenv("OPENROUTER_API_KEY", "")
-    model = os.getenv("VLM_MODEL", "openrouter/free")
 
-    if not key:
-        return "OpenRouter API key not configured."
+app = FastAPI(title="Visual Memory Engine - ESP32-CAM prototype",
+              lifespan=lifespan)
 
-    prompt = os.getenv(
-        "VLM_PROMPT",
-        "Describe what is happening in this image. "
-        "Focus on people, posture, objects, unusual events, "
-        "and anything that may require attention. Be concise."
+
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+# --------------------------------------------------------------------------
+# Request bodies
+# --------------------------------------------------------------------------
+
+class ObjectIn(BaseModel):
+    name: str
+    owner: Optional[str] = None
+    description: Optional[str] = None
+    aliases: List[str] = []
+
+
+class PlaceIn(BaseModel):
+    name: str
+    kind: str = "room"
+    aliases: List[str] = []
+
+
+class PersonIn(BaseModel):
+    name: str
+    aliases: List[str] = []
+
+
+class CameraIn(BaseModel):
+    name: str
+    place: Optional[str] = None
+
+
+class ObservationIn(BaseModel):
+    object: Optional[str] = None
+    object_id: Optional[int] = None
+    place: Optional[str] = None
+    person: Optional[str] = None
+    camera: Optional[str] = None
+    confidence: Optional[float] = None
+    detail: Optional[str] = None
+    source: str = "manual"
+    observed_at: Optional[str] = None
+    evidence_id: Optional[int] = None
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+def _human_time(iso):
+    if not iso:
+        return "unknown time"
+    try:
+        return datetime.fromisoformat(iso).astimezone().strftime("%a %d %b, %H:%M")
+    except ValueError:
+        return iso
+
+
+def _phrase(observation):
+    """Turn one observation into the sentence a caregiver actually wants."""
+    where = observation["location"]
+    if observation.get("place"):
+        article = "" if where.lower().startswith("the ") else "the "
+        where = "at " + article + where
+    return "{} was last seen {} on {}.".format(
+        observation["object"], where, _human_time(observation["observed_at"])
     )
 
-    b64 = base64.b64encode(image_bytes).decode("ascii")
 
-    payload = {
-        "model": model,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": prompt
-                    },
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:image/jpeg;base64,{b64}"
-                        }
-                    }
-                ]
-            }
-        ],
-        "max_tokens": 180
-    }
+def _require_object(object_id):
+    obj = memory.get_object(object_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="Object not registered")
+    return obj
 
-    r = requests.post(
-        "https://openrouter.ai/api/v1/chat/completions",
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "http://localhost:8000",
-            "X-Title": "ESP32-CAM VLM Prototype"
-        },
-        json=payload,
-        timeout=120
-    )
 
-    r.raise_for_status()
+def _prune_captures():
+    if CAPTURE_RETENTION <= 0:
+        return
+    files = sorted(CAPTURE_DIR.glob("*.jpg"), key=lambda p: p.stat().st_mtime)
+    for path in files[:-CAPTURE_RETENTION]:
+        path.unlink(missing_ok=True)
 
-    data = r.json()
 
-    return data["choices"][0]["message"]["content"]
+# --------------------------------------------------------------------------
+# Dashboard and evidence
+# --------------------------------------------------------------------------
 
-def ask_ollama(image_bytes: bytes) -> str:
-    model = os.getenv("VLM_MODEL", "")
-    base = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
-    if not model:
-        return "Ollama VLM not configured. Set VLM_MODEL in .env."
-
-    prompt = os.getenv(
-        "VLM_PROMPT",
-        "Describe what is happening in this image. Focus on people, posture, objects, unusual events, and anything that may require attention. Be concise."
-    )
-    b64 = base64.b64encode(image_bytes).decode("ascii")
-
-    r = requests.post(
-        f"{base}/api/generate",
-        json={"model": model, "prompt": prompt, "images": [b64], "stream": False},
-        timeout=120,
-    )
-    r.raise_for_status()
-    return r.json().get("response", "")
-
-def ask_vlm(image_bytes: bytes) -> str:
-    provider = os.getenv("VLM_PROVIDER", "openrouter").lower()
-
-    if provider == "openrouter":
-        return ask_openrouter(image_bytes)
-
-    if provider == "ollama":
-        return ask_ollama(image_bytes)
-
-    return "Unknown VLM provider."
-
-@app.get("/", response_class=HTMLResponse)
+@app.get("/")
 def dashboard():
-    return HTMLResponse("""<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<title>ESP32-CAM VLM</title>
-<style>
-body { font-family: system-ui, sans-serif; max-width: 900px; margin: 30px auto; padding: 0 20px; }
-img { max-width: 100%; border-radius: 12px; border: 1px solid #ccc; }
-.card { padding: 18px; border: 1px solid #ddd; border-radius: 12px; margin-top: 18px; }
-pre { white-space: pre-wrap; }
-</style>
-</head>
-<body>
-<h1>ESP32-CAM → VLM</h1>
-<p id="status">Waiting for camera...</p>
-<div class="card"><img id="camera" src="" alt="Latest frame"></div>
-<div class="card"><h2>VLM interpretation</h2><pre id="vlm">Waiting...</pre></div>
-<script>
-async function refresh() {
-  const r = await fetch('/status');
-  const d = await r.json();
-  document.getElementById('status').textContent =
-    d.timestamp ? 'Last frame: ' + d.timestamp + ' | ' + d.size + ' bytes' : 'Waiting for camera...';
-  document.getElementById('vlm').textContent = d.vlm;
-  if (d.filename) document.getElementById('camera').src = '/captures/' + d.filename + '?t=' + Date.now();
-}
-setInterval(refresh, 2500);
-refresh();
-</script>
-</body>
-</html>""")
+    index = STATIC_DIR / "index.html"
+    if not index.exists():
+        return JSONResponse({"error": "dashboard not installed"}, status_code=500)
+    return FileResponse(index, media_type="text/html")
 
-@app.get("/status")
-def status():
-    return JSONResponse(last_result)
+
+@app.get("/health")
+def health():
+    return {"ok": True, "provider": os.getenv("VLM_PROVIDER", "mock")}
+
 
 @app.get("/captures/{filename}")
 def capture(filename: str):
-    from fastapi.responses import FileResponse
-    path = CAPTURE_DIR / filename
-    if not path.exists():
-        return JSONResponse({"error": "not found"}, status_code=404)
+    path = (CAPTURE_DIR / Path(filename).name).resolve()
+    if path.parent != CAPTURE_DIR.resolve() or not path.exists():
+        raise HTTPException(status_code=404, detail="Snapshot not found")
     return FileResponse(path, media_type="image/jpeg")
 
+
+@app.get("/api/status")
+def status():
+    return {
+        "provider": os.getenv("VLM_PROVIDER", "mock"),
+        "model": os.getenv("VLM_MODEL") or None,
+        "stats": memory.stats(),
+        "latest": memory.latest_perception(),
+        "recent_observations": memory.recent_observations(limit=12),
+    }
+
+
+# --------------------------------------------------------------------------
+# Registry
+# --------------------------------------------------------------------------
+
+@app.get("/objects")
+def get_objects():
+    return memory.list_objects()
+
+
+@app.post("/objects", status_code=201)
+def post_object(body: ObjectIn):
+    object_id = memory.register_object(
+        body.name, owner=body.owner, description=body.description,
+        aliases=body.aliases,
+    )
+    return memory.get_object(object_id)
+
+
+@app.get("/places")
+def get_places():
+    return memory.list_places()
+
+
+@app.post("/places", status_code=201)
+def post_place(body: PlaceIn):
+    place_id = memory.register_place(body.name, kind=body.kind,
+                                     aliases=body.aliases)
+    return {"id": place_id, "name": body.name, "kind": body.kind}
+
+
+@app.get("/people")
+def get_people():
+    return memory.list_people()
+
+
+@app.post("/people", status_code=201)
+def post_person(body: PersonIn):
+    person_id = memory.register_person(body.name, aliases=body.aliases)
+    return {"id": person_id, "name": body.name}
+
+
+@app.get("/cameras")
+def get_cameras():
+    return memory.list_cameras()
+
+
+@app.post("/cameras", status_code=201)
+def post_camera(body: CameraIn):
+    camera_id = memory.register_camera(body.name, place=body.place)
+    return {"id": camera_id, "name": body.name, "place": body.place}
+
+
+# --------------------------------------------------------------------------
+# Memory API
+# --------------------------------------------------------------------------
+
+@app.post("/observations", status_code=201)
+def post_observation(body: ObservationIn):
+    try:
+        return memory.record_observation(
+            obj=body.object, object_id=body.object_id, place=body.place,
+            person=body.person, camera=body.camera, confidence=body.confidence,
+            detail=body.detail, source=body.source,
+            observed_at=body.observed_at, evidence_id=body.evidence_id,
+        )
+    except memory.UnknownName as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/objects/{object_id}/last-seen")
+def get_last_seen(object_id: int):
+    obj = _require_object(object_id)
+    observation = memory.last_seen(object_id)
+
+    if not observation:
+        return {
+            "object": obj,
+            "found": False,
+            "answer": "{} has not been seen yet.".format(obj["name"]),
+            "observation": None,
+        }
+
+    return {
+        "object": obj,
+        "found": True,
+        "answer": _phrase(observation),
+        "observation": observation,
+    }
+
+
+@app.get("/objects/{object_id}/timeline")
+def get_timeline(object_id: int, limit: int = Query(100, ge=1, le=1000)):
+    obj = _require_object(object_id)
+    observations = memory.timeline(object_id, limit=limit)
+    return {
+        "object": obj,
+        "observations": observations,
+        "spans": memory.spans(observations),
+    }
+
+
+@app.get("/places/{place_id}/objects")
+def get_place_objects(place_id: int):
+    return memory.objects_in_place(place_id)
+
+
+@app.get("/query/last-seen")
+def query_last_seen(object: str = Query(..., min_length=1)):
+    """Name-based lookup, for the dashboard's question box."""
+    object_id = memory.resolve_object(object)
+    if object_id is None:
+        raise HTTPException(
+            status_code=404,
+            detail="I do not know an object called {!r}. Register it first."
+                   .format(object),
+        )
+    return get_last_seen(object_id)
+
+
+# --------------------------------------------------------------------------
+# Camera ingestion
+# --------------------------------------------------------------------------
+
+def _process_frame(raw, camera_name):
+    """Blocking work for one frame: store evidence, perceive, remember."""
+    image_bytes = perception.normalize_image(raw)
+
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    filename = "{}_{:03d}.jpg".format(stamp, int(time.time() * 1000) % 1000)
+    (CAPTURE_DIR / filename).write_bytes(image_bytes)
+    _prune_captures()
+
+    evidence_id = memory.record_evidence(
+        filename, size_bytes=len(image_bytes), camera=camera_name
+    )
+
+    registry = memory.registry_summary()
+    result = perception.interpret(image_bytes, registry)
+
+    memory.record_perception(
+        evidence_id, provider=result["provider"], model=result["model"],
+        summary=result["summary"], raw_text=result["raw_text"],
+        error=result["error"],
+    )
+
+    recorded, skipped = [], []
+    for item in result["observations"]:
+        try:
+            recorded.append(memory.record_observation(
+                obj=item["object"], place=item["place"], person=item["person"],
+                camera=camera_name, confidence=item["confidence"],
+                detail=item["detail"], source="vlm", evidence_id=evidence_id,
+            ))
+        except memory.UnknownName:
+            # The model named something outside the registry. Keep the frame,
+            # drop the claim.
+            skipped.append(item["object"])
+
+    return {
+        "ok": result["error"] is None,
+        "evidence": filename,
+        "evidence_id": evidence_id,
+        "summary": result["summary"],
+        "error": result["error"],
+        "observations": recorded,
+        "unregistered": skipped,
+    }
+
+
 @app.post("/camera/frame")
-async def receive_frame(request: Request):
-    global last_result
+async def receive_frame(request: Request,
+                        camera: Optional[str] = Query(None)):
     raw = await request.body()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty body")
+
+    camera_name = (camera or request.headers.get("X-Camera-Name")
+                   or DEFAULT_CAMERA)
 
     try:
-        image_bytes = normalize_image(raw)
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        filename = f"{stamp}_{int(time.time()*1000)%1000:03d}.jpg"
-        (CAPTURE_DIR / filename).write_bytes(image_bytes)
-
-        try:
-            vlm_text = ask_vlm(image_bytes)
-        except Exception as exc:
-            vlm_text = f"VLM error: {type(exc).__name__}: {exc}"
-
-        last_result = {
-            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "vlm": vlm_text,
-            "filename": filename,
-            "size": len(image_bytes),
-        }
-        return last_result
+        result = await run_in_threadpool(_process_frame, raw, camera_name)
     except Exception as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
+        raise HTTPException(
+            status_code=400,
+            detail="{}: {}".format(type(exc).__name__, exc),
+        )
+
+    # Keep the reply small: the ESP32 prints it to the serial monitor.
+    return {
+        "ok": result["ok"],
+        "evidence": result["evidence"],
+        "observations": len(result["observations"]),
+        "summary": (result["summary"] or "")[:180],
+        "error": result["error"],
+    }

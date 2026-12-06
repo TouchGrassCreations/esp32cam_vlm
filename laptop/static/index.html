@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Visual Memory</title>
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --panel: #ffffff;
+    --ink: #16181d;
+    --muted: #666e7a;
+    --line: #e2e5ea;
+    --accent: #2f6fed;
+    --good: #1a7f4b;
+    --warn: #a35a00;
+    --bad: #b3261e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14161a;
+      --panel: #1c1f25;
+      --ink: #e8eaee;
+      --muted: #99a1ad;
+      --line: #2c313a;
+      --accent: #6a9bff;
+      --good: #58c68f;
+      --warn: #e0a35c;
+      --bad: #ef8079;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px 20px 60px;
+    background: var(--bg); color: var(--ink);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  .wrap { max-width: 1100px; margin: 0 auto; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin-bottom: 6px; }
+  h1 { font-size: 20px; margin: 0; letter-spacing: -0.01em; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.07em;
+       color: var(--muted); margin: 0 0 12px; font-weight: 600; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 18px; }
+  @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line);
+           border-radius: 12px; padding: 16px; }
+  .panel.wide { grid-column: 1 / -1; }
+  img.frame { width: 100%; border-radius: 8px; border: 1px solid var(--line);
+              background: var(--bg); display: block; }
+  pre { white-space: pre-wrap; word-break: break-word; margin: 0; font: inherit; }
+  input, select, button {
+    font: inherit; padding: 8px 10px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--ink);
+  }
+  button { background: var(--accent); color: #fff; border-color: transparent;
+           cursor: pointer; }
+  button.ghost { background: transparent; color: var(--ink); border-color: var(--line); }
+  button:hover { filter: brightness(1.08); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .row > * { flex: 0 0 auto; }
+  .row .grow { flex: 1 1 160px; min-width: 0; }
+  .answer { font-size: 17px; line-height: 1.45; margin: 14px 0 6px; }
+  .answer strong { font-weight: 650; }
+  .meta { color: var(--muted); font-size: 13px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th { text-align: left; font-weight: 600; color: var(--muted);
+       font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em;
+       padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  td { padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr:last-child td { border-bottom: 0; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px;
+          font-size: 12px; border: 1px solid var(--line); color: var(--muted); }
+  .conf-high { color: var(--good); }
+  .conf-mid { color: var(--warn); }
+  .conf-low { color: var(--bad); }
+  .empty { color: var(--muted); font-style: italic; }
+  .err { color: var(--bad); }
+  .stack { display: grid; gap: 10px; }
+  .thumb { width: 100%; max-width: 260px; border-radius: 8px;
+           border: 1px solid var(--line); margin-top: 10px; display: block; }
+  details summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+  fieldset { border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+             margin: 0 0 12px; }
+  legend { padding: 0 6px; color: var(--muted); font-size: 12px;
+           text-transform: uppercase; letter-spacing: 0.05em; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>Visual Memory</h1>
+    <span class="sub" id="engine">loading…</span>
+  </header>
+  <div class="sub" id="counts"></div>
+
+  <div class="grid">
+
+    <section class="panel">
+      <h2>Ask memory</h2>
+      <div class="row">
+        <select id="askObject" class="grow"></select>
+        <button id="askBtn">Where was it last seen?</button>
+      </div>
+      <div id="answer" class="answer empty">Pick a registered object.</div>
+      <div id="answerMeta" class="meta"></div>
+      <img id="answerImg" class="thumb" alt="" hidden>
+    </section>
+
+    <section class="panel">
+      <h2>Live camera</h2>
+      <img id="liveImg" class="frame" alt="Latest frame">
+      <div class="meta" id="liveMeta" style="margin-top:10px">Waiting for a frame…</div>
+      <div id="liveSummary" style="margin-top:8px"><pre>—</pre></div>
+      <div id="liveError" class="err" style="margin-top:8px"></div>
+    </section>
+
+    <section class="panel wide">
+      <h2>Timeline</h2>
+      <div class="row">
+        <select id="timelineObject" class="grow"></select>
+        <button class="ghost" id="timelineBtn">Show timeline</button>
+      </div>
+      <div id="spans" style="margin-top:14px"></div>
+      <details style="margin-top:12px">
+        <summary>Raw observations</summary>
+        <div id="rawObs" style="margin-top:10px"></div>
+      </details>
+    </section>
+
+    <section class="panel wide">
+      <h2>Recent activity</h2>
+      <div id="recent"></div>
+    </section>
+
+    <section class="panel wide">
+      <h2>Registry</h2>
+      <p class="sub" style="margin-top:-6px">
+        The system only remembers things registered here — the vision model is
+        told these exact names and asked not to invent others.
+      </p>
+
+      <div class="grid" style="margin-top:14px">
+        <fieldset>
+          <legend>Object</legend>
+          <div class="stack">
+            <input id="objName" class="grow" placeholder="Dad's watch">
+            <input id="objOwner" class="grow" placeholder="Owner (optional) — Dad">
+            <input id="objAliases" class="grow" placeholder="Aliases, comma separated — watch, wristwatch">
+            <div><button data-add="object">Add object</button></div>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Place</legend>
+          <div class="stack">
+            <input id="placeName" class="grow" placeholder="kitchen counter">
+            <select id="placeKind">
+              <option value="room">room</option>
+              <option value="landmark">landmark</option>
+            </select>
+            <input id="placeAliases" class="grow" placeholder="Aliases, comma separated">
+            <div><button data-add="place">Add place</button></div>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Person</legend>
+          <div class="stack">
+            <input id="personName" class="grow" placeholder="Dad">
+            <input id="personAliases" class="grow" placeholder="Aliases, comma separated">
+            <div><button data-add="person">Add person</button></div>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Camera</legend>
+          <div class="stack">
+            <input id="camName" class="grow" placeholder="esp32cam-1">
+            <input id="camPlace" class="grow" placeholder="Room this camera watches">
+            <div><button data-add="camera">Add camera</button></div>
+          </div>
+        </fieldset>
+      </div>
+
+      <div id="registryLists" class="grid" style="margin-top:6px"></div>
+    </section>
+
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+function fmtTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  return isNaN(d) ? iso : d.toLocaleString([], {
+    weekday: "short", day: "2-digit", month: "short",
+    hour: "2-digit", minute: "2-digit"
+  });
+}
+
+function confClass(c) {
+  if (c == null) return "";
+  return c >= 0.7 ? "conf-high" : c >= 0.4 ? "conf-mid" : "conf-low";
+}
+
+function confText(c) {
+  return c == null ? "—" : Math.round(c * 100) + "%";
+}
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"]/g,
+    (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
+}
+
+async function api(path, options) {
+  const r = await fetch(path, options);
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.detail || r.statusText);
+  return body;
+}
+
+function table(headers, rows) {
+  if (!rows.length) return '<p class="empty">Nothing yet.</p>';
+  return '<table><thead><tr>' + headers.map(h => '<th>' + h + '</th>').join('')
+    + '</tr></thead><tbody>' + rows.map(r => '<tr>' + r.map(c => '<td>' + c + '</td>').join('') + '</tr>').join('')
+    + '</tbody></table>';
+}
+
+// ---------------------------------------------------------------- registry
+
+let objects = [];
+
+async function loadRegistry() {
+  const [objs, places, people, cameras] = await Promise.all([
+    api('/objects'), api('/places'), api('/people'), api('/cameras')
+  ]);
+  objects = objs;
+
+  for (const sel of [$('askObject'), $('timelineObject')]) {
+    const keep = sel.value;
+    sel.innerHTML = objs.length
+      ? objs.map(o => '<option value="' + o.id + '">' + esc(o.name) + '</option>').join('')
+      : '<option value="">No objects registered</option>';
+    if (keep) sel.value = keep;
+  }
+
+  $('registryLists').innerHTML =
+    '<div>' + '<h2>Objects</h2>' + table(['Name', 'Owner', 'Seen'],
+      objs.map(o => [esc(o.name), esc(o.owner || '—'), o.observation_count])) + '</div>' +
+    '<div>' + '<h2>Places</h2>' + table(['Name', 'Kind'],
+      places.map(p => [esc(p.name), '<span class="pill">' + esc(p.kind) + '</span>'])) + '</div>' +
+    '<div>' + '<h2>People</h2>' + table(['Name'], people.map(p => [esc(p.name)])) + '</div>' +
+    '<div>' + '<h2>Cameras</h2>' + table(['Name', 'Watches'],
+      cameras.map(c => [esc(c.name), esc(c.place || 'unassigned')])) + '</div>';
+}
+
+const splitList = (v) => v.split(',').map(s => s.trim()).filter(Boolean);
+
+async function addEntry(kind) {
+  const post = (path, body) => api(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+
+  try {
+    if (kind === 'object') {
+      if (!$('objName').value.trim()) return;
+      await post('/objects', {
+        name: $('objName').value.trim(),
+        owner: $('objOwner').value.trim() || null,
+        aliases: splitList($('objAliases').value)
+      });
+      $('objName').value = $('objOwner').value = $('objAliases').value = '';
+    } else if (kind === 'place') {
+      if (!$('placeName').value.trim()) return;
+      await post('/places', {
+        name: $('placeName').value.trim(),
+        kind: $('placeKind').value,
+        aliases: splitList($('placeAliases').value)
+      });
+      $('placeName').value = $('placeAliases').value = '';
+    } else if (kind === 'person') {
+      if (!$('personName').value.trim()) return;
+      await post('/people', {
+        name: $('personName').value.trim(),
+        aliases: splitList($('personAliases').value)
+      });
+      $('personName').value = $('personAliases').value = '';
+    } else if (kind === 'camera') {
+      if (!$('camName').value.trim()) return;
+      await post('/cameras', {
+        name: $('camName').value.trim(),
+        place: $('camPlace').value.trim() || null
+      });
+      $('camName').value = $('camPlace').value = '';
+    }
+    await loadRegistry();
+  } catch (err) {
+    alert('Could not save: ' + err.message);
+  }
+}
+
+document.querySelectorAll('[data-add]').forEach(btn =>
+  btn.addEventListener('click', () => addEntry(btn.dataset.add)));
+
+// ------------------------------------------------------------------- ask
+
+async function ask() {
+  const id = $('askObject').value;
+  if (!id) return;
+  try {
+    const data = await api('/objects/' + id + '/last-seen');
+    $('answer').className = 'answer';
+    $('answer').innerHTML = '<strong>' + esc(data.answer) + '</strong>';
+
+    const obs = data.observation;
+    if (obs) {
+      const bits = [
+        'confidence <span class="' + confClass(obs.confidence) + '">' + confText(obs.confidence) + '</span>',
+        'source: ' + esc(obs.source),
+        obs.camera ? 'camera: ' + esc(obs.camera) : null,
+        obs.detail ? esc(obs.detail) : null
+      ].filter(Boolean);
+      $('answerMeta').innerHTML = bits.join(' &middot; ');
+      if (obs.evidence) {
+        $('answerImg').src = '/captures/' + obs.evidence;
+        $('answerImg').hidden = false;
+      } else {
+        $('answerImg').hidden = true;
+      }
+    } else {
+      $('answerMeta').textContent = '';
+      $('answerImg').hidden = true;
+    }
+  } catch (err) {
+    $('answer').className = 'answer err';
+    $('answer').textContent = err.message;
+    $('answerMeta').textContent = '';
+    $('answerImg').hidden = true;
+  }
+}
+
+$('askBtn').addEventListener('click', ask);
+$('askObject').addEventListener('change', ask);
+
+// -------------------------------------------------------------- timeline
+
+async function showTimeline() {
+  const id = $('timelineObject').value;
+  if (!id) return;
+  const data = await api('/objects/' + id + '/timeline?limit=200');
+
+  $('spans').innerHTML = table(
+    ['Location', 'From', 'Until', 'Observations', 'Best confidence'],
+    data.spans.map(s => [
+      esc(s.location),
+      fmtTime(s.since),
+      s.since === s.until ? '—' : fmtTime(s.until),
+      s.observation_count,
+      '<span class="' + confClass(s.max_confidence) + '">' + confText(s.max_confidence) + '</span>'
+    ]).reverse()
+  );
+
+  $('rawObs').innerHTML = table(
+    ['Time', 'Location', 'Confidence', 'Source', 'Detail', 'Evidence'],
+    data.observations.slice().reverse().map(o => [
+      fmtTime(o.observed_at),
+      esc(o.location),
+      '<span class="' + confClass(o.confidence) + '">' + confText(o.confidence) + '</span>',
+      esc(o.source),
+      esc(o.detail || '—'),
+      o.evidence ? '<a href="/captures/' + esc(o.evidence) + '" target="_blank">snapshot</a>' : '—'
+    ])
+  );
+}
+
+$('timelineBtn').addEventListener('click', showTimeline);
+
+// ---------------------------------------------------------------- status
+
+async function refresh() {
+  let data;
+  try {
+    data = await api('/api/status');
+  } catch (err) {
+    $('engine').textContent = 'server unreachable';
+    return;
+  }
+
+  $('engine').textContent = 'perception: ' + data.provider
+    + (data.model ? ' · ' + data.model : '');
+  const s = data.stats;
+  $('counts').textContent = s.objects + ' objects · ' + s.places + ' places · '
+    + s.observations + ' observations · ' + s.evidence + ' snapshots';
+
+  const latest = data.latest;
+  if (latest && latest.filename) {
+    $('liveImg').src = '/captures/' + latest.filename;
+    $('liveMeta').textContent = fmtTime(latest.captured_at)
+      + (latest.camera ? ' · ' + latest.camera : '')
+      + (latest.size_bytes ? ' · ' + latest.size_bytes + ' bytes' : '');
+    $('liveSummary').innerHTML = '<pre>' + esc(latest.summary || '—') + '</pre>';
+    $('liveError').textContent = latest.error || '';
+  }
+
+  $('recent').innerHTML = table(
+    ['Time', 'Object', 'Location', 'Confidence', 'Camera', 'Evidence'],
+    data.recent_observations.map(o => [
+      fmtTime(o.observed_at),
+      esc(o.object),
+      esc(o.location),
+      '<span class="' + confClass(o.confidence) + '">' + confText(o.confidence) + '</span>',
+      esc(o.camera || '—'),
+      o.evidence ? '<a href="/captures/' + esc(o.evidence) + '" target="_blank">snapshot</a>' : '—'
+    ])
+  );
+}
+
+loadRegistry().then(refresh);
+setInterval(refresh, 3000);
+setInterval(loadRegistry, 30000);
+</script>
+</body>
+</html>

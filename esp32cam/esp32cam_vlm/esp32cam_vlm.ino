@@ -7,6 +7,15 @@
 // Copy secrets.h.example to secrets.h and fill in your own values.
 const int SERVER_PORT = 8000;
 
+// Identifies this camera to the memory service. Register it in the dashboard
+// and assign it a room, so observations know which place they came from.
+// Give each board a different name if you add more.
+const char* CAMERA_NAME = "esp32cam-1";
+
+// Seconds between frames. A VLM call takes a few seconds and usually costs
+// money, so slow is sensible. Lower it once the pipeline works.
+const unsigned long CAPTURE_INTERVAL_SECONDS = 10;
+
 String serverUrl;
 
 #define PWDN_GPIO_NUM     32
@@ -95,7 +104,10 @@ void sendFrame() {
   HTTPClient http;
   http.begin(serverUrl);
   http.addHeader("Content-Type", "image/jpeg");
-  http.setTimeout(15000);
+  // The server answers only after the vision model has replied, which can
+  // take tens of seconds. A short timeout here shows up as error -11 even
+  // though the frame was actually remembered.
+  http.setTimeout(60000);
 
   int response = http.POST(fb->buf, fb->len);
 
@@ -114,7 +126,7 @@ void setup() {
   delay(1000);
 
   serverUrl = "http://" + String(SERVER_IP) + ":" +
-              String(SERVER_PORT) + "/camera/frame";
+              String(SERVER_PORT) + "/camera/frame?camera=" + String(CAMERA_NAME);
 
   setupCamera();
   setupWiFi();
@@ -132,7 +144,5 @@ void loop() {
 
   sendFrame();
 
-  // One image every 10 seconds for the prototype.
-  // Increase/decrease after the basic pipeline works.
-  delay(10000);
+  delay(CAPTURE_INTERVAL_SECONDS * 1000UL);
 }

@@ -1,3 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local runtime data
 /laptop/captures
+/laptop/data
+*.db
+*.db-wal
+*.db-shm
+
+# Secrets
 .env
 esp32cam/esp32cam_vlm/secrets.h
